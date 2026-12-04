@@ -21,10 +21,9 @@ jobs:
     - name: Use Node.js 24
       uses: actions/setup-node@v4
       with:
-        node-version: 24
+        node-version: '24.14.0'
         cache: 'pnpm'
-    - run: pnpm bootstrap
-    - run: pnpm build
+    - run: pnpm install --frozen-lockfile
     - run: pnpm build:zcode --base-url https://downloads.example.com/zcode/
 
     - name: Generate release tag
