@@ -1,6 +1,7 @@
 import http, { type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { generateText, jsonSchema, Output } from "ai";
+import { gzipSync } from "node:zlib";
+import { generateText, jsonSchema, Output, streamText } from "ai";
 import { describe, expect, it, vi } from "vitest";
 import { createAnthropicCompatFetch } from "../src/model/anthropic-stream-compat.js";
 import {
@@ -591,6 +592,80 @@ describe("AI SDK Provider execution", () => {
     } finally {
       await closeServer(proxy);
       await closeServer(upstream);
+    }
+  });
+
+  it("streams gzipped Anthropic replies for the Start Plan model through the proxy", async () => {
+    const providerId = "account:bigmodel-start-plan";
+    const modelId = "GLM-5.3-Flash";
+    const text = "Start Plan reply";
+    const encoded = gzipSync(
+      [
+        sseFrame("message_start", {
+          type: "message_start",
+          message: {
+            id: "msg_1",
+            type: "message",
+            role: "assistant",
+            model: modelId,
+            content: [],
+            stop_reason: null,
+            stop_sequence: null,
+            usage: { input_tokens: 1, output_tokens: 0 },
+          },
+        }),
+        sseFrame("content_block_start", {
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "text", text: "" },
+        }),
+        sseFrame("content_block_delta", {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text },
+        }),
+        sseFrame("content_block_stop", { type: "content_block_stop", index: 0 }),
+        sseFrame("message_delta", {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn", stop_sequence: null },
+          usage: { output_tokens: 1 },
+        }),
+        sseFrame("message_stop", { type: "message_stop" }),
+      ].join(""),
+    );
+    const requests: string[] = [];
+    const proxy = http.createServer((request, response) => {
+      requests.push(request.url ?? "");
+      request.resume();
+      response.writeHead(200, {
+        "content-type": "text/event-stream",
+        "content-encoding": "gzip",
+        "content-length": encoded.length,
+      });
+      response.end(encoded);
+    });
+
+    try {
+      const proxyUrl = await listenServer(proxy);
+      const baseURL = `${proxyUrl}/api/anthropic`;
+      const fixture = new TestProviderConfigFixture({
+        env: { ZCODE_HTTP_PROXY: proxyUrl },
+        providers: {
+          [providerId]: { kind: "anthropic", accountMode: "start-plan", baseURL, apiKey: "test" },
+        },
+      });
+
+      const result = streamText({
+        model: fixture.resolve({ providerId, modelId }).model,
+        prompt: "hello",
+        maxRetries: 0,
+      });
+
+      await expect(result.text).resolves.toBe(text);
+      await expect(result.finishReason).resolves.toBe("stop");
+      expect(requests).toEqual([`${baseURL}/v1/messages`]);
+    } finally {
+      await closeServer(proxy);
     }
   });
 

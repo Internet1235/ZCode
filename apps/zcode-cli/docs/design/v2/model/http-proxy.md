@@ -50,6 +50,7 @@ No Proxy 对以上代理来源都生效，支持 `*`、精确 host、host:port�
   匹配；配置接口自身使用独立 `HttpClientPort`，不得进入 routing 形成递归。
 - 无代理配置或命中显式 No Proxy 时继续使用原生 `fetch`。
 - 启用代理时通过 adapter 层统一 fetch 转发，保留响应流，避免破坏 streaming。
+- proxy-aware fetch 自己发请求时（启用代理或自定义 CA），按 `Content-Encoding` 流式解码 `gzip`（含 `x-gzip`）、`deflate` 和 `br`。多层编码按相反顺序解码，解码层数与原生 `fetch` 一样最多五层。解码后的响应移除原来的 `Content-Encoding` 和 `Content-Length`，无需等上游结束就能交付 SSE。不支持的编码或超出层数使本次请求失败；损坏的压缩正文使本次读取失败。HEAD、无正文状态和明确长度为零的响应不解码；只有编码头而没有发出任何正文的分块响应仍可读取为空。`HttpClientPort` 的 Node 原始响应与原生 `fetch` 的路径保持不变。
 - 当命中了自定义 CA 配置时，adapter 必须确保直连 HTTPS、HTTPS proxy 和 HTTP CONNECT 路径都使用同一份额外信任链。
 - Desktop main 必须在创建首个窗口前把 Electron 网络策略独立应用到 `defaultSession` 与 `persist:zcode-embedded-browser`：设置页存在 `httpProxy` 时两个 Session 都使用 `session.setProxy({ mode: "fixed_servers", proxyRules, proxyBypassRules })`，其中 `proxyBypassRules` 来自 `httpProxyNoProxy`；留空时 `defaultSession` 使用 `mode: "direct"`，`persist:zcode-embedded-browser` 使用 `mode: "system"`，并在更新策略后关闭旧连接池。留空时不下发 `proxyBypassRules`——bypass 规则只对 `fixed_servers` 有意义，`system` 模式的例外列表由 OS 自己维护。两个 Session 中任意一个应用失败都不得阻止另一个继续配置；配置变更只保证下次应用启动生效，设置页必须提示用户重启。
 - Desktop Window Host 必须把其托管的 proxy-aware transport 作为 `RemoteAssetNetworkPort` 注入 desktop-attached remote 部署。manifest、组件归档和进度 `HEAD` 不得在 transport 缺失或失败时回退裸 `fetch`；standalone server 未注入该 port 时保持原有直连合同。
@@ -62,6 +63,15 @@ No Proxy 对以上代理来源都生效，支持 `*`、精确 host、host:port�
 - 当 `network.noProxy` 或 `ZCODE_NO_PROXY` 存在时，子进程环境必须同时补齐大小写形式；标准 `NO_PROXY` / `no_proxy` 不作为 provider/app/通用 `HttpClientPort` 继承输入，但可作为 `WebFetch` 专用 fallback，或作为用户 tool passthrough 恢复。
 - stdio MCP server 的启动环境必须走同一个子进程网络环境构造函数；HTTP/SSE MCP transport 必须传入 proxy-aware fetch，不能依赖 Node 的 global fetch 自动读取代理环境。
 - core、bootstrap、CLI、TUI 和普通业务 adapter 不得直接调用 `fetch`、`http.request` 或 `https.request`；例外只允许在明确的网络 adapter/provider transport 边界中出现，并由架构测试守住。
+
+```mermaid
+flowchart LR
+  Upstream[上游响应] -->|直连原生 fetch| Decoded[解码后的正文]
+  Upstream -->|代理或自定义 CA| Transport[CLI 网络 adapter 流式解码]
+  Transport --> Decoded
+  Decoded --> Errors[Provider 业务错误解析]
+  Errors --> SDK[Provider 兼容层与 SDK]
+```
 
 ## 边界
 
@@ -78,6 +88,7 @@ No Proxy 对以上代理来源都生效，支持 `*`、精确 host、host:port�
 ## 测试覆盖
 
 - `ZCODE_HTTP_PROXY` 能让模型请求经过本地 HTTP proxy。
+- 经代理返回压缩 Anthropic SSE 时，真实 SDK 能读到 Start Plan 的正文和正常结束原因。五层编码流在 EOF 前即可读取，取消会关闭连接；超出层数、不支持的编码或压缩损坏只影响本次请求，HEAD 不尝试解码，带编码头的空正文仍可读取。
 - `network.noProxy` 或 `ZCODE_NO_PROXY` 命中时模型请求绕过代理直连上游。
 - `ZCODE_HTTP_PROXY` 也能让 `WebFetch` 经过同一代理；`WebSearch` handler 内部模型请求会复用 provider 传输层代理。
 - `ZCODE_AGENT_CA_CERT` 能让 `WebFetch` 信任自定义 CA；`WebSearch` handler 内部模型请求会复用 provider 证书策略。

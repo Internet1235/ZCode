@@ -1,5 +1,11 @@
 import http from "node:http";
 import https from "node:https";
+import {
+  DecompressionStream,
+  ReadableStream as NodeReadableStream,
+  type CompressionFormat,
+  type ReadableStreamDefaultReader as NodeReadableStreamDefaultReader,
+} from "node:stream/web";
 import { ProxyAgent } from "proxy-agent";
 import {
   loadTlsCaCertificates,
@@ -9,6 +15,14 @@ import {
 import { readIncomingResponse, toWebResponse } from "./incoming-response.js";
 
 export type NetworkFetch = typeof globalThis.fetch;
+
+const MAX_COMPRESSION_LAYERS = 5;
+const COMPRESSION_FORMATS = new Map<string, CompressionFormat>([
+  ["gzip", "gzip"],
+  ["x-gzip", "gzip"],
+  ["deflate", "deflate"],
+  ["br", "brotli"],
+]);
 
 interface NetworkProxyFetchOptions {
   caCertFile?: string;
@@ -172,10 +186,11 @@ function fetchWithAgent(
         responseMessage.once("close", cleanupAll);
         responseMessage.once("error", onResponseError);
         // 回调里抛出的东西没人接得住、会打死整个 agent 进程（network/incoming-response.ts）：
-        // 表示不了的状态码只让这一次请求失败。
+        // 无法转换的状态码或响应编码只让这一次请求失败。
         let response: Response;
         try {
-          response = toWebResponse(readIncomingResponse(message));
+          const original = toWebResponse(readIncomingResponse(message));
+          response = request.method === "HEAD" ? original : decodeResponse(original);
         } catch (error) {
           message.destroy();
           rejectOnce(error);
@@ -191,6 +206,70 @@ function fetchWithAgent(
     clientRequest.on("error", onRequestError);
     clientRequest.once("close", onRequestClose);
     clientRequest.end(request.body);
+  });
+}
+
+function decodeResponse(response: Response): Response {
+  const { body, headers, status, statusText } = response;
+  const encoding = headers.get("content-encoding");
+  if (!body || !encoding || headers.get("content-length") === "0") return response;
+
+  const formats: CompressionFormat[] = [];
+  for (const name of encoding.split(",").reverse()) {
+    const coding = name.trim().toLowerCase();
+    if (!coding || coding === "identity") continue;
+    const format = COMPRESSION_FORMATS.get(coding);
+    if (!format) throw new TypeError("Unsupported HTTP response Content-Encoding");
+    if (formats.length === MAX_COMPRESSION_LAYERS) {
+      throw new TypeError("Too many HTTP response Content-Encoding layers");
+    }
+    formats.push(format);
+  }
+  if (formats.length === 0) return response;
+
+  // Node http 不像原生 fetch 自动解压；压缩字节会让 SSE 解析器把正文误判为空流。
+  const decodedHeaders = new Headers(headers);
+  decodedHeaders.delete("content-encoding");
+  decodedHeaders.delete("content-length");
+  return new Response(decodeBody(body, formats), { headers: decodedHeaders, status, statusText });
+}
+
+function decodeBody(
+  body: ReadableStream<Uint8Array>,
+  formats: readonly CompressionFormat[],
+): ReadableStream<Uint8Array> {
+  const source = body.getReader();
+  let decoder: NodeReadableStreamDefaultReader<Uint8Array> | undefined;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (!decoder) {
+        // 等第一个分块再启动解码器，避免把带编码头的零字节响应误报为压缩损坏。
+        const first = await source.read();
+        if (first.done) {
+          controller.close();
+          return;
+        }
+        const input = new NodeReadableStream<Uint8Array>({
+          start: (controller) => controller.enqueue(first.value),
+          async pull(controller) {
+            const next = await source.read();
+            if (next.done) controller.close();
+            else controller.enqueue(next.value);
+          },
+          cancel: (reason) => source.cancel(reason),
+        });
+        decoder = formats
+          .reduce(
+            (stream, format) => stream.pipeThrough<Uint8Array>(new DecompressionStream(format)),
+            input,
+          )
+          .getReader();
+      }
+      const next = await decoder.read();
+      if (next.done) controller.close();
+      else controller.enqueue(next.value);
+    },
+    cancel: (reason) => (decoder ?? source).cancel(reason),
   });
 }
 
