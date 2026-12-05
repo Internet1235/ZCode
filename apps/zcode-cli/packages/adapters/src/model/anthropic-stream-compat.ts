@@ -9,6 +9,13 @@ import {
 type ProviderFetch = typeof globalThis.fetch;
 
 const SSE_FRAME_SEPARATOR_PATTERN = /\r\n\r\n|\n\n|\r\r/;
+const jsonResponseShapes = new WeakMap<Response, string>();
+
+export function recordAnthropicJsonResponseShape(response: Response, body: unknown): void {
+  if (readJsonContentType(response)) {
+    jsonResponseShapes.set(response, classifyJsonResponseShape(body));
+  }
+}
 
 export function createAnthropicCompatFetch(baseFetch: ProviderFetch): ProviderFetch {
   return async (input, init) => {
@@ -23,11 +30,12 @@ export function createAnthropicCompatFetch(baseFetch: ProviderFetch): ProviderFe
       safeParseRecord(request.body)?.stream === true
     ) {
       // SDK 的 SSE 解码器会把 JSON 当作无事件的 EOF；在解码前保留真实协议错误。
+      const shape = jsonResponseShapes.get(response) ?? "unavailable JSON shape";
       void response.body?.cancel().catch(() => {});
       throw Object.assign(
         new AiSdkModelAdapterError(
           ModelErrorCode.InvalidModelResponse,
-          `Anthropic Messages returned ${jsonContentType} for a streaming request; expected text/event-stream.`,
+          `Anthropic Messages returned ${jsonContentType} for a streaming request; expected text/event-stream. Response shape: ${shape}.`,
           {
             context: {
               errorPhase: "response",
@@ -49,6 +57,24 @@ export function createAnthropicCompatFetch(baseFetch: ProviderFetch): ProviderFe
 }
 
 export const createAnthropicStreamCompatFetch = createAnthropicCompatFetch;
+
+function classifyJsonResponseShape(body: unknown): string {
+  const envelope = safeRecord(body);
+  const error = envelope?.type === "error" ? safeRecord(envelope.error) : undefined;
+  if (error) {
+    if (error.type === "authentication_error") return "Anthropic authentication error";
+    if (error.type === "permission_error") return "Anthropic permission error";
+    return "Anthropic error";
+  }
+  if (
+    envelope?.type === "message" &&
+    envelope.role === "assistant" &&
+    Array.isArray(envelope.content)
+  ) {
+    return "non-streaming Anthropic message";
+  }
+  return "unrecognized JSON";
+}
 
 function applyAnthropicRequestBodyCompatibility(
   init: RequestInit | undefined,

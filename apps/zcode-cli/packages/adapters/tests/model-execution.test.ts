@@ -399,7 +399,7 @@ describe("AI SDK Provider execution", () => {
       expected: {
         code: ModelErrorCode.InvalidModelResponse,
         message:
-          "Anthropic Messages returned application/json for a streaming request; expected text/event-stream.",
+          "Anthropic Messages returned application/json for a streaming request; expected text/event-stream. Response shape: unrecognized JSON.",
         context: {
           errorPhase: "response",
           providerRequestId: "upstream-fixture-id",
@@ -408,6 +408,30 @@ describe("AI SDK Provider execution", () => {
           source: "provider",
           statusCode: 200,
         },
+      },
+    },
+    {
+      label: "reports an Anthropic authentication envelope without retaining its message",
+      body: { type: "error", error: { type: "authentication_error", message: "fixture secret" } },
+      expected: {
+        code: ModelErrorCode.InvalidModelResponse,
+        message:
+          "Anthropic Messages returned application/json for a streaming request; expected text/event-stream. Response shape: Anthropic authentication error.",
+        context: { providerRequestId: "upstream-fixture-id", retryable: false, statusCode: 200 },
+      },
+    },
+    {
+      label: "distinguishes a non-streaming Anthropic message from an error",
+      body: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "text", text: "fixture reply" }],
+      },
+      expected: {
+        code: ModelErrorCode.InvalidModelResponse,
+        message:
+          "Anthropic Messages returned application/json for a streaming request; expected text/event-stream. Response shape: non-streaming Anthropic message.",
+        context: { providerRequestId: "upstream-fixture-id", retryable: false, statusCode: 200 },
       },
     },
     {

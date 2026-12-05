@@ -23,7 +23,10 @@ import {
 } from "@zcode/contracts";
 import type { RegistryProviderConfig } from "@zcode/provider";
 import { withOpenRouterAttributionHeaders } from "@zcode/shared";
-import { createAnthropicCompatFetch } from "./anthropic-stream-compat.js";
+import {
+  createAnthropicCompatFetch,
+  recordAnthropicJsonResponseShape,
+} from "./anthropic-stream-compat.js";
 import { createModelRequestSecurityState } from "./request-security-edition/index.js";
 import type { ModelRequestSecurityState, ModelRequestSecurityPort } from "./request-security.js";
 import { createOpenAIResponsesJsonCompatFetch } from "./openai-responses-json-compat.js";
@@ -710,6 +713,9 @@ async function detectProviderBusinessError(
 
   const failure = readProviderBusinessFailureFromBody(body);
   if (!failure) {
+    if (options.providerKind === "anthropic" && response.ok) {
+      recordAnthropicJsonResponseShape(response, body);
+    }
     return undefined;
   }
 
