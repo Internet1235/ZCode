@@ -1,6 +1,7 @@
 import http, { type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { gzipSync } from "node:zlib";
+import { ModelErrorCode } from "@zcode/contracts";
 import { generateText, jsonSchema, Output, streamText } from "ai";
 import { describe, expect, it, vi } from "vitest";
 import { createAnthropicCompatFetch } from "../src/model/anthropic-stream-compat.js";
@@ -9,7 +10,7 @@ import {
   createProviderBusinessErrorFetch,
   observeProviderFetch,
 } from "../src/model/model-execution.js";
-import { TestProviderConfigFixture } from "./test-provider-config.js";
+import { createTestAiSdkModelAdapter, TestProviderConfigFixture } from "./test-provider-config.js";
 
 describe("AI SDK Provider execution", () => {
   it("旁路观测包装实际网络出口，不替换响应内容", async () => {
@@ -389,6 +390,77 @@ describe("AI SDK Provider execution", () => {
       responseStatus: 200,
       statusCode: 500,
     } satisfies Partial<ProviderBusinessError>);
+  });
+
+  it.each([
+    {
+      label: "rejects an unrecognized HTTP 200 JSON response before decoding an Anthropic stream",
+      body: { unexpected: "fixture-only body" },
+      expected: {
+        code: ModelErrorCode.InvalidModelResponse,
+        message:
+          "Anthropic Messages returned application/json for a streaming request; expected text/event-stream.",
+        context: {
+          errorPhase: "response",
+          providerRequestId: "upstream-fixture-id",
+          responseContentType: "application/json",
+          retryable: false,
+          source: "provider",
+          statusCode: 200,
+        },
+      },
+    },
+    {
+      label: "keeps a recognized HTTP 200 JSON business error in an Anthropic stream",
+      body: {
+        error: { code: "1311", message: "Fixture plan unavailable" },
+        request_id: "upstream-fixture-id",
+      },
+      expected: {
+        code: ModelErrorCode.ModelRequestFailed,
+        message: "Fixture plan unavailable",
+        context: {
+          providerCode: "1311",
+          providerRequestId: "upstream-fixture-id",
+          responseStatus: 200,
+          retryable: false,
+          source: "provider",
+        },
+      },
+    },
+  ])("$label", async ({ body, expected }) => {
+    const providerId = "account:bigmodel-start-plan";
+    const modelId = "GLM-5.3-Flash";
+    const requests: unknown[] = [];
+    const upstream = http.createServer(async (request, response) => {
+      request.setEncoding("utf8");
+      requests.push(JSON.parse((await Array.fromAsync(request)).join("")));
+      response.writeHead(200, {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "upstream-fixture-id",
+      });
+      response.end(JSON.stringify(body));
+    });
+
+    try {
+      const baseURL = await listenServer(upstream);
+      const adapter = createTestAiSdkModelAdapter({
+        registry: new TestProviderConfigFixture({
+          env: {},
+          providers: {
+            [providerId]: { kind: "anthropic", baseURL, apiKey: "test" },
+          },
+        }),
+      });
+      const model = adapter.createModel({ providerId, modelId });
+
+      await expect(
+        Array.fromAsync(model.streamText({ messages: [{ role: "user", content: "Ping" }] })),
+      ).rejects.toMatchObject(expected);
+      expect(requests).toEqual([expect.objectContaining({ model: modelId, stream: true })]);
+    } finally {
+      await closeServer(upstream);
+    }
   });
 
   it("turns HTTP 200 SSE error events into business errors", async () => {

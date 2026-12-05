@@ -1162,6 +1162,10 @@ async function handleStreamChunk(input: {
     ? toProviderStreamBoundaryEvent(input.chunk)
     : undefined;
   const emittedRetryBoundaryEvent = input.emittedRetryBoundaryEvent || providerEventObserved;
+  if (input.chunk.type === "error" && input.chunk.error instanceof AiSdkModelAdapterError) {
+    // SDK 会把 fetch 抛出的协议错误放进 error chunk；本地错误码不能当作上游业务码。
+    return handleStreamErrorEvent({ ...input, emittedRetryBoundaryEvent }, input.chunk.error);
+  }
   const providerBusinessFinishError = detectProviderBusinessFinishError({
     providerId: String(input.statusContext.providerId),
     providerKind: input.statusContext.providerKind,
@@ -1332,6 +1336,7 @@ async function handleStreamErrorEvent(
   error: unknown,
 ): Promise<Awaited<ReturnType<typeof handleStreamChunk>>> {
   if (isRequestVerificationRejection(error) || input.canRecoverProjectToken(error)) throw error;
+  const errorPhase = readModelFailureErrorPhase(error) ?? "stream";
   const retryWithRepairedHistory =
     !input.emittedRetryBoundaryEvent && input.repairThinkingSignatureRejection(error);
   const statusContext = retryWithRepairedHistory
@@ -1399,7 +1404,7 @@ async function handleStreamErrorEvent(
       retryable: failureDecision.canRetry,
       statusCode: failure.statusCode,
       streamOutputCommitted: input.emittedRetryBoundaryEvent,
-      ...modelFailureStatusFields(error, failure, "stream"),
+      ...modelFailureStatusFields(error, failure, errorPhase),
       timestamp: new Date().toISOString(),
       type: "model_request_failed",
     },
@@ -1443,7 +1448,7 @@ async function handleStreamErrorEvent(
       terminalError: new TerminalStreamChunkError(
         toAdapterError(error, failure, statusContext, input.attempt, {
           ...failureDecision.context,
-          errorPhase: "stream",
+          errorPhase,
           unrecognizedCodeStreak,
         }),
       ),

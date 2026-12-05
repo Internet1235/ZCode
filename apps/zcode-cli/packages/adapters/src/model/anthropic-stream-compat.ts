@@ -1,3 +1,5 @@
+import { ModelErrorCode } from "@zcode/contracts";
+import { AiSdkModelAdapterError } from "./errors.js";
 import {
   ProviderBuiltinToolStreamRewriter,
   rewriteProviderBuiltinToolContent,
@@ -10,8 +12,39 @@ const SSE_FRAME_SEPARATOR_PATTERN = /\r\n\r\n|\n\n|\r\r/;
 
 export function createAnthropicCompatFetch(baseFetch: ProviderFetch): ProviderFetch {
   return async (input, init) => {
-    const response = await baseFetch(input, applyAnthropicRequestBodyCompatibility(init));
-    return rewriteAnthropicJsonThinkingResponse(filterAnthropicStream(response));
+    const request = applyAnthropicRequestBodyCompatibility(init);
+    const response = await baseFetch(input, request);
+    const jsonContentType = readJsonContentType(response);
+    if (!jsonContentType) return filterAnthropicStream(response);
+
+    if (
+      response.ok &&
+      typeof request?.body === "string" &&
+      safeParseRecord(request.body)?.stream === true
+    ) {
+      // SDK 的 SSE 解码器会把 JSON 当作无事件的 EOF；在解码前保留真实协议错误。
+      void response.body?.cancel().catch(() => {});
+      throw Object.assign(
+        new AiSdkModelAdapterError(
+          ModelErrorCode.InvalidModelResponse,
+          `Anthropic Messages returned ${jsonContentType} for a streaming request; expected text/event-stream.`,
+          {
+            context: {
+              errorPhase: "response",
+              providerRequestId:
+                (
+                  response.headers.get("x-request-id")?.trim() ||
+                  response.headers.get("request-id")?.trim()
+                )?.slice(0, 256) || undefined,
+              responseContentType: jsonContentType,
+            },
+          },
+        ),
+        { responseStatus: response.status, statusCode: response.status },
+      );
+    }
+
+    return rewriteAnthropicJsonThinkingResponse(response);
   };
 }
 
@@ -131,10 +164,6 @@ function filterAnthropicStream(response: Response): Response {
 }
 
 async function rewriteAnthropicJsonThinkingResponse(response: Response): Promise<Response> {
-  if (!shouldRewriteAnthropicJson(response)) {
-    return response;
-  }
-
   const text = await response.clone().text();
   const parsed = safeParseRecord(text);
   if (!parsed) {
@@ -149,9 +178,11 @@ async function rewriteAnthropicJsonThinkingResponse(response: Response): Promise
   return cloneTextResponse(response, JSON.stringify(sanitized.value));
 }
 
-function shouldRewriteAnthropicJson(response: Response): boolean {
-  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-  return contentType.includes("application/json") || contentType.includes("+json");
+function readJsonContentType(response: Response): string | undefined {
+  const contentType = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+  return contentType === "application/json" || contentType?.endsWith("+json")
+    ? contentType
+    : undefined;
 }
 
 function cloneTextResponse(response: Response, body: string): Response {
